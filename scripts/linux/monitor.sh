@@ -1,9 +1,10 @@
 #!/system/bin/sh
 # shellcheck shell=bash
 #
-# monitor.sh v3.18 — мониторинг состояния rooted Android
+# monitor.sh v3.19 — мониторинг состояния rooted Android
 # Автор: GoldenFrog
-# Проверено на: Pixel 8 Pro (husky, Tensor G3) и POCO F3 (alioth, SM8250)
+# Целевые устройства: Pixel 8 Pro (husky, Tensor G3) и POCO F3 (alioth, SM8250)
+# [3.19] Проверка на Android ожидается; тесты на моках не заменяют её.
 #
 # Запуск:  su -c sh /sdcard/monitor.sh [опции]     (bash найдётся сам)
 # Справка: sh monitor.sh --help
@@ -37,12 +38,16 @@ if [ -z "${BASH_VERSION:-}" ]; then
 	exit 3
 fi
 
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+	echo "[!] Требуется Bash 4.0 или новее." >&2
+	exit 3
+fi
 shopt -s extglob nullglob
 # Байтовая локаль: ширину кириллических подписей считаем сами (см. kv),
 # а printf/awk не путаются в многобайтовых символах на bionic.
 export LC_ALL=C
 
-readonly VERSION="3.18"
+readonly VERSION="3.19"
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  НАСТРОЙКИ
@@ -86,6 +91,10 @@ CPU_CRIT=90
 CPU_WARN_MULT=1.5     # load average относительно числа ядер
 CPU_CRIT_MULT=2.0
 BATT_TEMP_WARN=45     # °C
+LOGCAT_LIMIT=4000     # [3.19] окно строк W/E/F; порог достижим в пределах окна
+LOGCAT_WARN=3000      # уникальные ошибки E/F без известного шума
+JOB_TIMEOUT=20        # секунд на фоновую команду
+LSP_BATCH=8           # максимальное число одновременных dumpsys package LSPosed
 
 SYSTEM_STATUS=$EXIT_OK
 
@@ -121,6 +130,21 @@ LOG_FD_OPEN=0
 CUR_SECTION=""
 readonly KV_WIDTH=13      # ширина подписи в символах
 
+# [3.19] Bash 4.0/4.1 ещё не умеет формат %(...)T. На более новом Bash
+# оставляем быстрый builtin; на старом используем date из системных утилит.
+TIME_PRINTF=0
+if [ "${BASH_VERSINFO[0]}" -gt 4 ] || [ "${BASH_VERSINFO[1]}" -ge 2 ]; then TIME_PRINTF=1; fi
+time_fmt() {   # переменная, формат date, epoch (-1 — сейчас)
+	local _tf_var="$1" _tf_fmt="$2" _tf_epoch="${3:--1}" _tf_value
+	if [ "$TIME_PRINTF" -eq 1 ]; then
+		printf -v "$_tf_var" "%($_tf_fmt)T" "$_tf_epoch" 2>/dev/null && return 0
+	fi
+	if [ "$_tf_epoch" = -1 ]; then _tf_value=$(date "+$_tf_fmt" 2>/dev/null)
+	else _tf_value=$(date -d "@$_tf_epoch" "+$_tf_fmt" 2>/dev/null); fi
+	local _tf_rc=$?
+	printf -v "$_tf_var" '%s' "$_tf_value"
+	return "$_tf_rc"
+}
 strip_ansi() { REPLY="${1//$'\033'\[*([0-9;])m/}"; }
 
 EMIT_COUNT=0   # [3.3] сколько строк выведено — по нему dry-run понимает, есть ли у секции данные
@@ -141,7 +165,7 @@ emit() {
 	fi
 	if [ "$LOG_FD_OPEN" -eq 1 ]; then
 		strip_ansi "$line"
-		printf -v ts '%(%H:%M:%S)T' -1
+		time_fmt ts "%H:%M:%S" -1
 		printf '%s  %s\n' "$ts" "$REPLY" >&3
 	fi
 }
@@ -347,8 +371,8 @@ prop() { REPLY="${PROP[$1]:-}"; }
 # ═════════════════════════════════════════════════════════════════════════════
 # Медленные внешние команды (dumpsys, settings, df, ping, CLI LSPosed) запускаются
 # заранее в фоне (prefetch), а секции забирают готовый вывод через jget — в том же
-# порядке, что и раньше, поэтому отчёт не меняется. Без фоновой задачи (например,
-# с -d или если временную папку не создать) jget просто выполняет команду сам.
+# порядке, что и раньше. В -d команды запускаются по запросу; если приватный
+# каталог не создать, возвращаем ошибку, а не неограниченное ожидание.
 #
 #   job  ИМЯ команда…  — запустить в фоне (повторный вызов с тем же именем — ничего)
 #   jget ИМЯ команда…  — REPLY = вывод (как $(…), без хвостовых переводов строки),
@@ -359,80 +383,170 @@ prop() { REPLY="${PROP[$1]:-}"; }
 # jget вызывается только в основном процессе — не внутри $(…), иначе wait не
 # дождётся задачи.
 JOB_DIR=""
-declare -A JOB_PID=()
+JOB_OWNER=""
+JOB_LAUNCHING=""; JOB_PREVIOUS_BG=""
+declare -A JOB_PID=() JOB_DEADLINE=() JOB_INCOMPLETE=()
 jobs_init() {
 	jobs_done
-	local d j
-	for d in /dev /data/local/tmp "${TMPDIR:-}" /tmp; do
+	local d j; local -a dirs=(/dev /data/local/tmp "${TMPDIR:-}" /tmp)
+	# Тестовый корень не должен создавать каталог в реальном /dev.
+	[ -n "$R" ] && dirs=("${TMPDIR:-/tmp}" /tmp)
+	for d in "${dirs[@]}"; do
 		[ -n "$d" ] && [ -d "$d" ] || continue
 		j="$d/.goldenfrog_monitor.$$.jobs"
-		rm -rf "$j" 2>/dev/null
-		mkdir -m 700 "$j" 2>/dev/null && { JOB_DIR="$j"; return 0; }
+		# Не удаляем чужой/старый каталог с совпавшим PID.
+		if mkdir -m 700 "$j" 2>/dev/null; then
+			JOB_DIR="$j"; JOB_OWNER="$BASHPID"; return 0
+		fi
 	done
 	return 1
 }
-# [3.17.1] Остановка задачи вместе с её потомками (dumpsys, settings, ping…):
-# раньше kill доставался только подоболочке-обёртке, а сама команда дорабатывала.
-# Потомки ищутся по PPID в /proc/<pid>/stat (поле после «) »), без pgrep.
+# [3.19] Проверяем владельца PID по реальному /proc, не по тестовому корню.
+# Нельзя посылать сигнал PID, который уже завершился и был переиспользован.
+job_live() {
+	local st state parent rest
+	IFS= read -r st 2>/dev/null < "/proc/$1/stat" || return 1
+	read -r state parent rest <<< "${st##*) }"
+	[ "$parent" = "$JOB_OWNER" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+# Сначала замораживаем родителя, потом потомков: вложенный timeout может
+# создать свою группу процессов. Используем только собственное дерево задач.
 kill_tree() {
-	local p="$1" f st c kids=()
+	local p="$1" f st c state parent rest
+	kill -STOP "$p" 2>/dev/null || return 0
 	for f in /proc/[0-9]*/stat; do
 		IFS= read -r st 2>/dev/null < "$f" || continue
-		st="${st##*) }"; st="${st#* }"           # «состояние ppid …» → «ppid …»
-		[ "${st%% *}" = "$p" ] || continue
-		c="${f#/proc/}"; kids+=("${c%/stat}")
+		read -r state parent rest <<< "${st##*) }"
+		[ "$parent" = "$p" ] || continue
+		[ "$state" = Z ] && continue
+		c="${f#/proc/}"; kill_tree "${c%/stat}"
 	done
-	kill "$p" 2>/dev/null
-	for c in "${kids[@]}"; do kill_tree "$c"; done
+	kill -KILL "$p" 2>/dev/null || :
 }
-jobs_done() {   # конец прохода: недождавшиеся задачи останавливаем, папку удаляем
+job_cancel() {
+	local p="$1" st state parent pg rest
+	job_live "$p" || return 0
+	IFS= read -r st 2>/dev/null < "/proc/$p/stat" || return 0
+	read -r state parent pg rest <<< "${st##*) }"
+	[ "$parent" = "$JOB_OWNER" ] || return 0
+	# Отдельная группа создаётся при job(). Не трогаем группу самого монитора.
+	[ "$pg" = "$p" ] && kill -STOP -- "-$p" 2>/dev/null
+	kill_tree "$p"
+	[ "$pg" = "$p" ] && kill -KILL -- "-$p" 2>/dev/null
+	return 0
+}
+jobs_done() {
 	local n p
+	[ -z "$JOB_OWNER" ] || [ "$BASHPID" = "$JOB_OWNER" ] || return 0
 	for n in "${!JOB_PID[@]}"; do
-		p="${JOB_PID[$n]}"
-		[ "$p" = done ] && continue
-		if [ -d "/proc/$p" ]; then kill_tree "$p"; fi
-		wait "$p" 2>/dev/null
+		p="${JOB_PID[$n]}"; [ "$p" = done ] && continue
+		job_cancel "$p"
+		wait "$p" 2>/dev/null || :
 	done
-	JOB_PID=()
+	# Сигнал между запуском & и записью PID: $! ещё принадлежит новой задаче.
+	if [ -n "$JOB_LAUNCHING" ] && [ -z "${JOB_PID[$JOB_LAUNCHING]:-}" ] && [ -n "$!" ] && [ "$!" != "$JOB_PREVIOUS_BG" ]; then
+		p=$!; job_cancel "$p"; wait "$p" 2>/dev/null || :
+	fi
+	JOB_PID=(); JOB_DEADLINE=(); JOB_INCOMPLETE=()
+	JOB_LAUNCHING=""; JOB_PREVIOUS_BG=""
 	[ -n "$JOB_DIR" ] && rm -rf "$JOB_DIR" 2>/dev/null
-	JOB_DIR=""
+	JOB_DIR=""; JOB_OWNER=""
+	return 0
 }
 job() {
-	local n="$1"; shift
-	[ -n "$JOB_DIR" ] && [ -z "${JOB_PID[$n]:-}" ] || return 0
-	# готовый вывод появляется под именем ИМЯ только целиком (mv), код — в ИМЯ.rc
-	{ "$@" 2>/dev/null < /dev/null | cat > "$JOB_DIR/$n.part"; echo "${PIPESTATUS[0]}" > "$JOB_DIR/$n.rc"
-	  mv -f "$JOB_DIR/$n.part" "$JOB_DIR/$n"; } 2>/dev/null &
-	JOB_PID[$n]=$!
+	local n="$1" limit=$JOB_TIMEOUT monitor=0; shift
+	[ -n "$JOB_DIR" ] && [ "$BASHPID" = "$JOB_OWNER" ] || return 1
+	[[ "$n" =~ ^[a-zA-Z0-9_.-]+$ ]] || return 1
+	[ -z "${JOB_PID[$n]:-}" ] || return 0
+	[ "$n" = lsp_cli ] && limit=40
+	JOB_DEADLINE[$n]=$((SECONDS + limit))
+	JOB_LAUNCHING="$n"; JOB_PREVIOUS_BG=$!
+	# Job control только на время запуска: отдельная группа для остановки.
+	[[ $- == *m* ]] && monitor=1
+	set -m
+	{
+		set +m
+		# Не держим дескриптор основного лога в дочерних процессах.
+		exec 3>&-
+		# Binder-сервисы пишут в pipe, а не в закрытый для них файл root.
+		"$@" 2>/dev/null < /dev/null | cat > "$JOB_DIR/$n.part"
+		local -a status=("${PIPESTATUS[@]}")
+		[ "${status[1]}" -eq 0 ] || status[0]=125
+		# Результат, завершившийся позднее deadline, не выдаём как актуальный.
+		[ "$SECONDS" -lt "${JOB_DEADLINE[$n]}" ] || status[0]=124
+		printf '%s\n' "${status[0]}" > "$JOB_DIR/$n.rc" && mv -f "$JOB_DIR/$n.part" "$JOB_DIR/$n"
+	} 2>/dev/null &
+	JOB_PID[$n]=$!; JOB_LAUNCHING=""
+	[ "$monitor" -eq 1 ] || set +m
+	return 0
+}
+# [3.19] wait только после появления результата/завершения задачи либо отмены.
+# Общий deadline считается от запуска, а не от первого обращения к результату.
+job_wait() {
+	local n="$1" p="${JOB_PID[$1]:-}" rc=125
+	[ -n "$p" ] || return 125
+	if [ "$p" != done ]; then
+		while [ ! -f "$JOB_DIR/$n" ]; do
+			if [ "$BASHPID" = "$JOB_OWNER" ] && ! job_live "$p"; then break; fi
+			if [ "$SECONDS" -ge "${JOB_DEADLINE[$n]}" ]; then
+				[ "$BASHPID" = "$JOB_OWNER" ] || return 124
+				job_cancel "$p"
+				wait "$p" 2>/dev/null || :
+				rm -f "$JOB_DIR/$n.part" "$JOB_DIR/$n" 2>/dev/null
+				printf '124\n' > "$JOB_DIR/$n.rc"
+				JOB_PID[$n]=done; JOB_INCOMPLETE[$n]=124
+				return 124
+			fi
+			sleep 0.05
+		done
+		if [ "$BASHPID" = "$JOB_OWNER" ]; then
+			wait "$p" 2>/dev/null || :; JOB_PID[$n]=done
+		fi
+	fi
+	IFS= read -r rc 2>/dev/null < "$JOB_DIR/$n.rc" || rc=125
+	[[ "$rc" =~ ^[0-9]+$ ]] && [ "$rc" -le 255 ] || rc=125
+	# Неполный файл не выдаём за успешное получение данных.
+	[ -f "$JOB_DIR/$n" ] || { [ "$rc" -eq 124 ] || rc=125; }
+	case "$rc" in 124|125) JOB_INCOMPLETE[$n]="$rc" ;; esac
+	return "$rc"
 }
 jget() {
-	local n="$1" rc=0 i=0; shift
-	if [ -n "${JOB_PID[$n]:-}" ]; then
-		[ "${JOB_PID[$n]}" = done ] || { wait "${JOB_PID[$n]}" 2>/dev/null; JOB_PID[$n]=done; }
-		# из подоболочки wait чужую задачу не ждёт — тогда ждём сам файл (до 60 с)
-		while [ ! -f "$JOB_DIR/$n" ] && [ -d "$JOB_DIR" ] && [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
-		# нулевые байты (бывают в дампах) bash отбрасывает — без предупреждения в stderr
-		REPLY=""; [ -f "$JOB_DIR/$n" ] && { REPLY=$(< "$JOB_DIR/$n"); } 2>/dev/null
-		IFS= read -r rc 2>/dev/null < "$JOB_DIR/$n.rc"
-		is_int "${rc:-x}" || rc=1
-		return "$rc"
+	local n="$1" rc; shift
+	REPLY=""
+	if [ -z "${JOB_PID[$n]:-}" ]; then
+		# В dry-run запускаются только востребованные задачи. Без приватного
+		# каталога не возвращаемся к неограниченному синхронному ожиданию.
+		job "$n" "$@" || { JOB_INCOMPLETE[$n]=125; return 125; }
 	fi
-	{ REPLY=$("$@" 2>/dev/null); } 2>/dev/null
+	job_wait "$n"; rc=$?
+	if [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ] && [ -f "$JOB_DIR/$n" ]; then
+		{ REPLY=$(< "$JOB_DIR/$n"); } 2>/dev/null
+	fi
+	return "$rc"
 }
-jout() { [ -z "$REPLY" ] || printf '%s\n' "$REPLY"; }   # вывод jget — как из самой команды
-# Перед замером top: чтобы фоновые команды не попали в замер. [3.16.1] Если
-# какая-то ещё работала (её результата не было), ждём ещё 1 с: проба 3161 на
-# Pixel 8 Pro — system_server после пачки dumpsys занят ~1,3 с (90 → 34%), потом
-# возвращается к фону. Если всё давно готово — без паузы.
+jout() { [ -z "$REPLY" ] || printf '%s\n' "$REPLY"; }
+# Перед top не должно остаться фоновых замеров. Пауза как в 3.16.1.
 jobs_wait_all() {
 	local n busy=0
 	for n in "${!JOB_PID[@]}"; do
 		[ "${JOB_PID[$n]}" = done ] && continue
 		[ -f "$JOB_DIR/$n" ] || busy=1
-		wait "${JOB_PID[$n]}" 2>/dev/null; JOB_PID[$n]=done
+		job_wait "$n" || :
 	done
 	[ "$busy" -eq 1 ] && sleep 1
 	return 0
+}
+# [3.19] Не скрываем тайм-ауты секций, даже если их отдельные парсеры
+# рассчитаны на пустой ответ. Перечисляем только имена задач, не их данные.
+jobs_report() {
+	local n
+	[ "${#JOB_INCOMPLETE[@]}" -gt 0 ] || return 0
+	section "СБОР ДАННЫХ" "(неполный отчёт)"
+	for n in $(printf '%s\n' "${!JOB_INCOMPLETE[@]}" | sort); do
+		if [ "${JOB_INCOMPLETE[$n]}" = 124 ]; then kv "$n" "тайм-аут"
+		else kv "$n" "сбой сбора"; fi
+	done
+	verdict 1 "часть данных не получена"
 }
 
 # Настройки Android: «settings list» на пространство имён — один раз за проход
@@ -450,16 +564,23 @@ settings_list_raw() {
 	# на «=», раньше принималась за новый ключ и проходила дальше в кэш.
 	if [ "$1" = secure ]; then settings list secure 2>/dev/null | awk 's && /<\/AndroidAttestation>/ { s = 0; next }
 		/^[a-z][a-z0-9_.]*=/ { s = 0 }
-		/^spoof_trickystore_keybox=./ { print "spoof_trickystore_keybox=1"; s = 1; next } !s'
+		/^spoof_trickystore_keybox=./ { print "spoof_trickystore_keybox=1"; s = 1; if (/<\/AndroidAttestation>/) s=0; next } !s'
+		local -a sg_status=("${PIPESTATUS[@]}")
+		[ "${sg_status[0]}" -eq 0 ] && [ "${sg_status[1]}" -eq 0 ]
 	else settings list "$1" 2>/dev/null; fi
 }
 settings_list() {   # settings_list ПРОСТРАНСТВО → REPLY = вывод «settings list»
 	jget "sg_$1" settings_list_raw "$1"
 }
 sget_load() {
-	local ns="$1" line k="" re='^([A-Za-z0-9_.:-]+)=(.*)$'
+	local ns="$1" line rc k="" re='^([A-Za-z0-9_.:-]+)=(.*)$'
 	SG_LOADED[$ns]=1
-	settings_list "$ns"
+	settings_list "$ns"; rc=$?
+	case "$rc" in
+		124|125) SG_LOADED[$ns]=failed; return 1 ;; # не множим зависшие вызовы
+		0) ;;
+		*) SG_LOADED[$ns]=get; return 1 ;;
+	esac
 	[ -n "$REPLY" ] || { SG_LOADED[$ns]=get; return 1; }   # list не ответил — по ключу
 	while IFS= read -r line; do
 		if [[ "$line" =~ $re ]]; then
@@ -471,7 +592,13 @@ sget_load() {
 }
 sget() {
 	[ -n "${SG_LOADED[$1]:-}" ] || sget_load "$1"
-	if [ "${SG_LOADED[$1]}" = get ]; then REPLY=$(settings get "$1" "$2" 2>/dev/null); return 0; fi
+	[ "${SG_LOADED[$1]}" != failed ] || { REPLY=null; return 1; }
+	if [ "${SG_LOADED[$1]}" = get ]; then
+		# Не запрашиваем секрет даже при отказе settings list.
+		[ "$1/$2" = secure/spoof_trickystore_keybox ] && { REPLY=null; return 1; }
+		jget "sg_get_$1.$2" settings get "$1" "$2" || { REPLY=null; return 1; }
+		return 0
+	fi
 	REPLY="${SG[$1/$2]-null}"
 }
 sg_reset() { SG_LOADED=(); SG=(); }
@@ -487,7 +614,9 @@ load_zones() {
 		IFS= read -r t 2>/dev/null < "$z/type" || continue
 		IFS= read -r v 2>/dev/null < "$z/temp" || continue
 		is_int "$v" || continue
-		[ "$v" -gt -30000 ] && [ "$v" -lt 150000 ] || continue
+		[ -n "$t" ] && [ "$v" -gt -10000 ] && [ "$v" -lt 150000 ] || continue
+		# Нормализуем десятичное значение: ведущий ноль не должен стать octal в mdeg.
+		if [[ "$v" == -* ]]; then v=$((-10#${v#-})); else v=$((10#$v)); fi
 		if [ -z "${TZONE[$t]:-}" ] || [ "$v" -gt "${TZONE[$t]}" ]; then TZONE[$t]="$v"; fi
 	done
 }
@@ -497,7 +626,9 @@ declare -A HAL HAL_TYPE HAL_STAT
 HAL_STATUS=""; HAL_READY=""
 load_thermal_hal() {
 	HAL=(); HAL_TYPE=(); HAL_STAT=(); HAL_STATUS=""; HAL_READY=""
-	local line name val typ in_cached=0
+	local line name val typ in_cached=0 thermal_raw
+	jget thermal_hal dumpsys thermalservice || return 0
+	thermal_raw="$REPLY"
 	while IFS= read -r line; do
 		case "$line" in
 			"Thermal Status:"*) HAL_STATUS="${line##*: }" ;;
@@ -506,14 +637,19 @@ load_thermal_hal() {
 		esac
 		if [ "$in_cached" -eq 1 ]; then
 			[[ "$line" == *"Temperature{"* ]] || { in_cached=0; continue; }
-			[[ "$line" =~ mValue=([-0-9.]+).*mType=(-?[0-9]+).*mName=([^,]+) ]] || continue
+			[[ "$line" =~ mValue=([-0-9.]+),.*mType=(-?[0-9]+),.*mName=([^,]+) ]] || continue
 			val="${BASH_REMATCH[1]}"; typ="${BASH_REMATCH[2]}"; name="${BASH_REMATCH[3]}"
+			# Границы в °C, до округления; неверные значения HAL не становятся нулём.
+			[[ "$val" =~ ^(-?)([0-9]{1,3})([.][0-9]+)?$ ]] && [ -n "$name" ] || continue
+			local deg=$((10#${BASH_REMATCH[2]}))
+			if [ "${BASH_REMATCH[1]}" = - ]; then [ "$deg" -lt 10 ] || continue
+			else [ "$deg" -lt 150 ] || continue; fi
 			[ -n "${HAL[$name]:-}" ] && continue
 			HAL[$name]="$val"; HAL_TYPE[$name]="$typ"
 			# [3.9] Статус датчика 0–6: выше 0 — датчик перешёл свой порог
 			[[ "$line" =~ mStatus=([0-9]+) ]] && HAL_STAT[$name]="${BASH_REMATCH[1]}"
 		fi
-	done < <(dumpsys thermalservice 2>/dev/null)
+	done <<< "$thermal_raw"
 }
 
 # м°C → «47.2»
@@ -603,7 +739,7 @@ print_header() {
 	prop ro.build.version.sdk; sdk="$REPLY"
 	prop ro.build.display.id; build="$REPLY"
 	prop ro.build.version.release; local rel="$REPLY"
-	local ts; printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
+	local ts; time_fmt ts "%Y-%m-%d %H:%M:%S" -1
 	CUR_SECTION="ЗАГОЛОВОК"
 	emit "${BOLD}════════════════════════════════════════${NC}"
 	emit "${BOLD} МОНИТОРИНГ СИСТЕМЫ ANDROID${NC}  v$VERSION"
@@ -680,7 +816,7 @@ storage_maint() {
 	[[ "$REPLY" =~ $re ]] || return 0
 	local y="${BASH_REMATCH[1]}" m="${BASH_REMATCH[2]}" dd="${BASH_REMATCH[3]}" hm="${BASH_REMATCH[4]}"
 	t=$(date -d "$y-$m-$dd $hm" +%s 2>/dev/null)
-	printf -v now '%(%s)T' -1
+	time_fmt now "%s" -1
 	if is_int "${t:-x}" && [ "$now" -ge "$t" ]; then
 		t=$(( (now - t) / 86400 ))
 		case "$t" in 0) ago="сегодня" ;; 1) ago="вчера" ;; *) ago="$t дн. назад" ;; esac
@@ -851,7 +987,7 @@ check_memory() {
 	local kills up_s
 	kills=$(dumpsys activity lmk 2>/dev/null | awk -F': *' '/Total number of kills/ { print $2; exit }')
 	if is_int "${kills:-x}"; then
-		read -r up_s _ < "$R/proc/uptime" 2>/dev/null
+		read -r up_s _ 2>/dev/null < "$R/proc/uptime"
 		local rate=""
 		up_s="${up_s%%.*}"
 		is_int "${up_s:-x}" && [ "$up_s" -ge 3600 ] && rate=" ${DIM}(~$(( kills * 3600 / up_s )) в час)${NC}"
@@ -876,7 +1012,7 @@ check_memory() {
 
 cpu_snapshot() {   # → REPLY="total idle" по строке cpu из /proc/stat
 	local c u n s i w q sq st
-	read -r c u n s i w q sq st _ < "$R/proc/stat"
+	read -r c u n s i w q sq st _ 2>/dev/null < "$R/proc/stat" || { REPLY=""; return 1; }
 	REPLY="$((u + n + s + i + w + q + sq + ${st:-0})) $((i + w))"
 }
 
@@ -927,6 +1063,52 @@ cores_word() {
 	else REPLY="$n ядер"; fi
 }
 
+# [3.19] policyN сортируем численно; related_cpus может содержать диапазоны.
+# REPLY_A — список путей или ядер, как в других коллекторах.
+cpu_policies() {
+	local p id i j; local -a paths=() ids=()
+	for p in "$R"/sys/devices/system/cpu/cpufreq/policy*; do
+		[ -d "$p" ] || continue
+		id="${p##*policy}"; [[ "$id" =~ ^[0-9]+$ ]] || continue
+		i=${#ids[@]}
+		while [ "$i" -gt 0 ] && [ "${ids[$((i-1))]}" -gt "$id" ]; do
+			j=$((i-1)); ids[$i]="${ids[$j]}"; paths[$i]="${paths[$j]}"; i=$j
+		done
+		ids[$i]="$id"; paths[$i]="$p"
+	done
+	REPLY_A=("${paths[@]}")
+}
+cpu_list() {
+	local item a b i; local -A seen=(); local -a items=()
+	REPLY_A=()
+	read -r -a items <<< "${1//,/ }"
+	for item in "${items[@]}"; do
+		[[ "$item" =~ ^([0-9]{1,4})(-([0-9]{1,4}))?$ ]] || continue
+		a=$((10#${BASH_REMATCH[1]})); b=${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}; b=$((10#$b))
+		[ "$a" -le "$b" ] && [ "$b" -le 4095 ] || continue
+		for ((i=a; i<=b; i++)); do
+			[ -z "${seen[$i]:-}" ] || continue
+			seen[$i]=1; REPLY_A+=("$i")
+		done
+	done
+}
+# Связь с cooling_device только по известному имени policy, не по индексу
+# thermal_zone. Ненулевой cur_state — свидетельство активного охлаждения,
+# но не доказательство, что именно оно вызвало всё снижение частоты.
+declare -A CPU_COOL=()
+load_cpu_cooling() {
+	CPU_COOL=()
+	local cd type cur id
+	for cd in "$R"/sys/class/thermal/cooling_device*; do
+		rd "$cd/type" || continue; type="$REPLY"
+		case "$type" in thermal-cpufreq-*|cpufreq-hw-*) ;; *) continue ;; esac
+		id="${type##*-}"; [[ "$id" =~ ^[0-9]+$ ]] || continue
+		rd "$cd/cur_state" || continue; cur="$REPLY"
+		is_int "$cur" && [ "$cur" -gt 0 ] || continue
+		CPU_COOL[$id]="$type"
+	done
+}
+
 check_cpu() {
 	section "ПРОЦЕССОР"
 	# [3.7] /proc/stat не прочитался — загрузка «н/д», а не 0%
@@ -962,19 +1144,30 @@ check_cpu() {
 	# [3.1] Частоты по кластерам: «Кластер N : 4× A510 · текущая / предел МГц».
 	# ▼ — предел ниже паспортного. Регулятор — одной строкой, а не в каждой.
 	load_core_types
-	local p cpus first n cur max hw gov govs="" line ctype idx=0
-	local -a _cl
-	for p in "$R"/sys/devices/system/cpu/cpufreq/policy*; do
+	local p cpus n cur max hw gov govs="" line ctype idx=0 policy_id cpu kind mixed
+	local -a _cl policies
+	cpu_policies; policies=("${REPLY_A[@]}")
+	load_cpu_cooling
+	for p in "${policies[@]}"; do
 		[ -d "$p" ] || continue
 		rd "$p/related_cpus"; cpus="$REPLY"
 		rd "$p/scaling_cur_freq"; cur="$REPLY"
 		rd "$p/scaling_max_freq"; max="$REPLY"
 		rd "$p/cpuinfo_max_freq"; hw="$REPLY"
 		rd "$p/scaling_governor"; gov="$REPLY"
-		is_int "$cur" && is_int "$max" || continue
 		idx=$((idx + 1))
-		read -r -a _cl <<< "$cpus"; n=${#_cl[@]}; first="${_cl[0]:-}"
-		ctype="${CORE_TYPE[$first]:-}"
+		if ! is_int "$cur" || ! is_int "$max" || [ "$cur" -lt 0 ] || [ "$max" -le 0 ]; then
+			kv "Кластер $idx" "частоты н/д"; continue
+		fi
+		cpu_list "$cpus"; _cl=("${REPLY_A[@]}"); n=${#_cl[@]}
+		ctype=""; mixed=0
+		for cpu in "${_cl[@]}"; do
+			kind="${CORE_TYPE[$cpu]:-}"
+			[ -n "$kind" ] || { mixed=1; break; }
+			[ -z "$ctype" ] || [ "$ctype" = "$kind" ] || { mixed=1; break; }
+			ctype="$kind"
+		done
+		[ "$mixed" -eq 0 ] || ctype=""
 		if [ -n "$ctype" ] && [ "$n" -gt 0 ]; then
 			line="${n}× $ctype · "
 		elif [ "$n" -gt 0 ]; then
@@ -984,7 +1177,12 @@ check_cpu() {
 		fi
 		line="$line$((cur / 1000)) / $((max / 1000)) МГц"
 		if is_int "$hw" && [ "$max" -lt "$hw" ]; then
-			line="$line ${YELLOW}▼${NC} ${DIM}(паспорт $((hw / 1000)))${NC}"
+			policy_id="${p##*policy}"
+			line="$line ${YELLOW}▼${NC} ${DIM}(паспорт $((hw / 1000))"
+			if [ -n "${CPU_COOL[$policy_id]:-}" ]; then
+				line="$line; охлаждение активно: ${CPU_COOL[$policy_id]}"
+			else line="$line; причина не подтверждена"; fi
+			line="$line)${NC}"
 		fi
 		kv "Кластер $idx" "$line"
 		[ -n "$gov" ] && [[ " $govs " != *" $gov "* ]] && govs="${govs:+$govs }$gov"
@@ -1082,10 +1280,13 @@ check_thermal() {
 		local -A ccl=() cmx=()
 		local -a gcores=()
 		local nc=0 pp cc g k zn zi
-		for pp in "$R"/sys/devices/system/cpu/cpufreq/policy*; do
+		local -a policies
+		cpu_policies; policies=("${REPLY_A[@]}")
+		for pp in "${policies[@]}"; do
 			rd "$pp/related_cpus" || continue
+			cpu_list "$REPLY"; [ "${#REPLY_A[@]}" -gt 0 ] || continue
 			nc=$((nc + 1))
-			for cc in $REPLY; do ccl[$cc]=$nc; done
+			for cc in "${REPLY_A[@]}"; do ccl[$cc]=$nc; done
 		done
 		for g in 0 1 2 3; do
 			# ядра группы g: g-й кластер cpufreq; последняя группа — все оставшиеся
@@ -1114,20 +1315,25 @@ check_thermal() {
 	fi
 	if [ "$shown" -eq 0 ] && zone_max '*cpu*'; then
 		mdeg "$REPLY"; t="$REPLY"; color_temp "$t"; kv "Процессор" "$REPLY"; shown=1
+		[ "${t%.*}" -gt "$max" ] && max="${t%.*}"
 	fi
 	[ "$shown" -eq 0 ] && kv "Процессор" "нет данных"
 
 	# GPU / TPU / корпус / батарея
 	if [ -n "${TZONE[G3D]:-}" ]; then mdeg "${TZONE[G3D]}"; color_temp "$REPLY"; kv "Графика" "$REPLY"
 	elif zone_max 'gpuss-*-usr' || zone_max 'gpu*'; then mdeg "$REPLY"; color_temp "$REPLY"; kv "Графика" "$REPLY"
-	elif rd "$R/sys/class/kgsl/kgsl-3d0/temp" && is_int "$REPLY"; then mdeg "$REPLY"; color_temp "$REPLY"; kv "Графика" "$REPLY"
+	elif rd "$R/sys/class/kgsl/kgsl-3d0/temp" && is_int "$REPLY" && [ "$REPLY" -gt -10000 ] && [ "$REPLY" -lt 150000 ]; then mdeg "$REPLY"; color_temp "$REPLY"; kv "Графика" "$REPLY"
 	fi
 	[ -n "${TZONE[TPU]:-}" ] && { mdeg "${TZONE[TPU]}"; color_temp "$REPLY"; kv "Нейроблок TPU" "$REPLY"; }
 
 	local skin=""
-	for name in "${!HAL_TYPE[@]}"; do
-		[ "${HAL_TYPE[$name]}" = "3" ] && { fdeg "${HAL[$name]}"; skin="$REPLY ${DIM}($name)${NC}"; break; }
-	done
+	if [ "${HAL_TYPE[VIRTUAL-SKIN]:-}" = 3 ]; then
+		fdeg "${HAL[VIRTUAL-SKIN]}"; skin="$REPLY ${DIM}(VIRTUAL-SKIN)${NC}"
+	else
+		for name in "${!HAL_TYPE[@]}"; do
+			[ "${HAL_TYPE[$name]}" = "3" ] && { fdeg "${HAL[$name]}"; skin="$REPLY ${DIM}($name)${NC}"; break; }
+		done
+	fi
 	if [ -z "$skin" ]; then
 		for name in skin_therm xo_therm quiet_therm; do
 			[ -n "${TZONE[$name]:-}" ] && { mdeg "${TZONE[$name]}"; skin="$REPLY°C ${DIM}($name)${NC}"; break; }
@@ -1146,15 +1352,16 @@ check_thermal() {
 		kv "Перегрев" "${DIM}Android не видит — у Xiaomi нагревом управляет mi_thermald${NC}"
 	elif [ "$HAL_READY" = "false" ]; then
 		kv "Перегрев" "${DIM}неизвестно — Thermal HAL не готов на этой прошивке${NC}"
-	elif is_int "${HAL_STATUS:-x}"; then
+	elif [[ "$HAL_STATUS" =~ ^[0-6]$ ]]; then
 		local s="$HAL_STATUS" lbl="${THERMAL_STATUS_NAMES[$HAL_STATUS]:-$HAL_STATUS}"
 		if   [ "$s" -ge 4 ]; then kv "Перегрев" "${RED}$lbl ($s)${NC}"; raise_status 2
 		elif [ "$s" -ge 2 ]; then kv "Перегрев" "${YELLOW}$lbl ($s)${NC}"; raise_status 1
 		else kv "Перегрев" "${GREEN}$lbl ($s)${NC}"; fi
+	else kv "Перегрев" "неизвестно — нет статуса Thermal HAL"
 	fi
 
 	# Троттлинг: охлаждающие устройства CPU/GPU/TPU с cur_state > 0
-	local cd type cur mx list="" off=""
+	local cd type cur mx list="" off="" readable=0
 	for cd in "$R"/sys/class/thermal/cooling_device*; do
 		IFS= read -r type 2>/dev/null < "$cd/type" || continue
 		case "$type" in
@@ -1162,8 +1369,10 @@ check_thermal() {
 			chg_mdis|dc_icl) continue ;;   # [3.8] зарядка — в «Батарее», строка «Контроллер»
 		esac
 		IFS= read -r cur 2>/dev/null < "$cd/cur_state" || continue
-		is_int "$cur" && [ "$cur" -gt 0 ] || continue
-		IFS= read -r mx 2>/dev/null < "$cd/max_state"
+		is_int "$cur" && [ "$cur" -ge 0 ] || continue
+		readable=$((readable+1))
+		[ "$cur" -gt 0 ] || continue
+		mx="?"; rd "$cd/max_state" && is_int "$REPLY" && mx="$REPLY"
 		case "$type" in
 			thermal-cpufreq-*)  list="$list, CPU-${type##*-} $cur/$mx" ;;
 			cpufreq-hw-*)       list="$list, CPU-${type##*-} $cur/$mx" ;;
@@ -1176,8 +1385,9 @@ check_thermal() {
 	[ -n "$off" ] && list="$list, отключены ядра:$off"
 	if [ -n "$list" ]; then
 		kv "Троттлинг" "${YELLOW}активен${NC}: ${list#, }"
-	else
-		kv "Троттлинг" "${GREEN}нет${NC} ${DIM}(по данным ядра)${NC}"   # [3.15.5] по аудиту: не абсолютная гарантия
+	elif [ "$readable" -gt 0 ]; then
+		kv "Троттлинг" "${GREEN}нет${NC} ${DIM}(по доступным данным ядра)${NC}"
+	else kv "Троттлинг" "неизвестно — нет доступных данных cooling_device"
 	fi
 }
 
@@ -1529,17 +1739,18 @@ bat_estimate() {   # «Хватит до»
 		upd=$(printf '%s\n' "$est" | sed -n 's/^battery_estimates_last_update_time=//p')
 		end=$(printf '%s\n' "$est" | sed -n 's/^time_remaining_estimate_millis=//p')
 		use=$(printf '%s\n' "$est" | sed -n 's/^time_remaining_estimate_based_on_usage=//p')
-		printf -v now '%(%s)T' -1
+		time_fmt now "%s" -1
 		if is_int "${upd:-x}" && is_int "${end:-x}" && [ "$end" -gt 0 ]; then
 			end=$(( (upd + end) / 1000 ))
 			end=$(( (end + 450) / 900 * 900 ))
 			if [ "$end" -gt "$now" ]; then
-				printf -v day '%(%Y%m%d)T' "$end"
-				if [ "$day" = "$(printf '%(%Y%m%d)T' -1)" ]; then printf -v wd '%(%H:%M)T' "$end"
+				time_fmt day "%Y%m%d" "$end"
+				local today_fmt; time_fmt today_fmt "%Y%m%d" -1
+				if [ "$day" = "$today_fmt" ]; then time_fmt wd "%H:%M" "$end"
 				else
-					printf -v wd '%(%u)T' "$end"
+					time_fmt wd "%u" "$end"
 					case "$wd" in 1) wd="пн" ;; 2) wd="вт" ;; 3) wd="ср" ;; 4) wd="чт" ;; 5) wd="пт" ;; 6) wd="сб" ;; 7) wd="вс" ;; esac
-					printf -v wd '%s %(%H:%M)T' "$wd" "$end"
+					local day_time; time_fmt day_time "%H:%M" "$end"; wd="$wd $day_time"
 				fi
 				out="$wd${use:+ ${DIM}($([ "$use" = 1 ] && echo "по использованию" || echo "по среднему расходу"))${NC}}"
 			fi
@@ -1689,8 +1900,8 @@ bat_modes() {
 			3)  # Адаптивная: драйвер Pixel отдаёт срок в секундах от текущего момента
 				[ -z "$dl" ] && dl="$ttf"
 				if [ -n "$dl" ]; then
-					printf -v now '%(%s)T' -1
-					printf -v eta '%(%H:%M)T' $((now + dl)); eta="зарядится к $eta"
+					time_fmt now "%s" -1
+					time_fmt eta "%H:%M" $((now + dl)); eta="зарядится к $eta"
 				fi ;;
 			2)  # Лимит 80%: time_to_full_now драйвера считает до 100%, поэтому своя оценка
 				if [ "$cap" -ge 80 ]; then eta="держит 80%"
@@ -1709,10 +1920,10 @@ bat_modes() {
 		al=$(dumpsys alarm 2>/dev/null | sed -n '/Next alarm clock information/{n;s/.*user:0 .*time:\([0-9][0-9]*\).*/\1/p;q}')
 		if is_int "${al:-x}" && [ "$al" -gt 0 ]; then
 			al=$((al / 1000))
-			printf -v ald '%(%Y%m%d)T' "$al"; printf -v now_d '%(%Y%m%d)T' -1
-			printf -v alh '%(%H:%M)T' "$al"
+			time_fmt ald "%Y%m%d" "$al"; time_fmt now_d "%Y%m%d" -1
+			time_fmt alh "%H:%M" "$al"
 			if [ "$ald" != "$now_d" ]; then
-				printf -v ald '%(%u)T' "$al"
+				time_fmt ald "%u" "$al"
 				case "$ald" in 1) ald="пн" ;; 2) ald="вт" ;; 3) ald="ср" ;; 4) ald="чт" ;; 5) ald="пт" ;; 6) ald="сб" ;; 7) ald="вс" ;; esac
 				alh="$ald $alh"
 			fi
@@ -1751,10 +1962,10 @@ bat_passport() {
 	if rd "$bms/authentic" && is_int "$REPLY"; then auth="$REPLY"
 	elif rd "$R/sys/class/power_supply/batt_verify/authen_result" && is_int "$REPLY"; then auth="$REPLY"; fi
 	if rd "$b/manufacturing_date" && is_int "$REPLY" && [ "$REPLY" -gt 946684800 ]; then
-		printf -v mdate '%(%d.%m.%Y)T' "$REPLY"
+		time_fmt mdate "%d.%m.%Y" "$REPLY"
 	fi
 	if rd "$b/first_usage_date" && is_int "$REPLY" && [ "$REPLY" -gt 946684800 ]; then
-		printf -v fdate '%(%d.%m.%Y)T' "$REPLY"
+		time_fmt fdate "%d.%m.%Y" "$REPLY"
 	fi
 	[ -n "$BAT_TECH" ] && info="$BAT_TECH"
 	[ -n "$btype" ] && info="${info:+$info · }$btype"
@@ -2389,55 +2600,93 @@ check_iperf3_speed() {
 
 # ── Logcat ───────────────────────────────────────────────────────────────────
 
-logcat_errors() { logcat -b main,system,crash -d '*:E' 2>/dev/null | grep -v '^--------- beginning of' | tail -n 2000; }
+# [3.19] Явный формат threadtime, ограничение на стороне logcat. При отказе
+# команды нельзя показывать «ошибок нет». W нужны для контекста и статистики.
+logcat_errors() { logcat -b main,system,crash -d -v threadtime -t "$LOGCAT_LIMIT" '*:W' 2>/dev/null; }
+logcat_analysis() {
+	# Вывод: C — счётчики; T — топ тегов; S — первые пять событий с контекстом.
+	# Сначала классифицируем сбои, затем точечно исключаем известный шум E.
+	# Теги без проверенных примеров (в том числе Qualcomm/Xiaomi) не исключаем
+	# целиком: вендорский сервис также может сообщить о реальном сбое.
+	awk '
+		BEGIN { noise["GAF"]=noise["GHAWB"]=noise["GABC"]=noise["GAv4"]=noise["DeviceAsWebcam"]=1 }
+		/^--------- / || /^[[:space:]]*$/ { next }
+		{
+			if ($1 !~ /^[0-9][0-9]-[0-9][0-9]$/ || $2 !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/ ||
+			    $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[WEF]$/) { bad++; next }
+			pri=$5; pid=$3; text=$0
+			sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[WEF][[:space:]]+/, "", text)
+			sep=index(text, ":"); if (!sep) { bad++; next }
+			tag=substr(text, 1, sep-1); sub(/[[:space:]]+$/, "", tag); gsub(/[[:cntrl:]]/, " ", tag)
+			msg=substr(text, sep+1); sub(/^[[:space:]]+/, "", msg)
+			if (tag == "") { bad++; next }
+			parsed++; if (pri=="W") warn++; else err++
+			fatalmsg = ((tag=="AndroidRuntime" || tag=="ActivityThread" || pri=="F") && msg ~ /^FATAL EXCEPTION(:|[[:space:]])/) ||
+			           ((tag=="libc" || tag=="DEBUG" || tag ~ /^crash_dump[0-9]*$/ || pri=="F") && msg ~ /^Fatal signal [0-9]+/)
+			anrmsg = (tag=="ActivityManager" || tag=="ActivityTaskManager" || tag=="WindowManager") && msg ~ /^ANR in /
+			key=pid SUBSEP tag
+			if (fatalmsg || anrmsg) {
+				if (fatalmsg) fatal++; else anr++
+				events++; if (events<=5) { context[key]=5; line=$0; gsub(/[[:cntrl:]]/, " ", line); sample[++ns]=line }
+				else delete context[key]
+			} else if (context[key]>0 && msg ~ /^(at[[:space:]]|Caused by:|Process:|Reason:|Abort message:|#[0-9][0-9]|backtrace:|java\.|android\.|kotlin\.)/) {
+				line=$0; gsub(/[[:cntrl:]]/, " ", line); sample[++ns]=line; context[key]--
+			}
+			if (!fatalmsg && !anrmsg && pri=="E" && noise[tag]) { ignored++; next }
+			if (pri!="W") { cnt[tag]++; if (!seen[tag SUBSEP msg]++) unique++ }
+		}
+		END {
+			printf "C|%d|%d|%d|%d|%d|%d|%d|%d\n", warn, err, ignored, unique, fatal, anr, bad, parsed
+			for (i=1; i<=3; i++) {
+				best=""; for (t in cnt) if (best=="" || cnt[t]>cnt[best] || (cnt[t]==cnt[best] && t<best)) best=t
+				if (best=="") break
+				printf "T|%d|%s\n",cnt[best],best; delete cnt[best]
+			}
+			for (i=1; i<=ns; i++) print "S|" sample[i]
+		}'
+}
 check_logcat() {
 	section "ОШИБКИ LOGCAT" "(main, system, crash)"
 	if [ "$NO_LOGCAT" -eq 1 ]; then
-		kv "Logcat" "пропущен (--no-logcat)"
-		return
+		kv "Logcat" "пропущен (--no-logcat)"; return
 	fi
-	local errors c
-	jget logcat logcat_errors; errors="$REPLY"
-	if [ -z "$errors" ]; then
-		kv "Ошибки" "${GREEN}нет${NC}"
-		return
+	local errors rc stats rec w=0 e=0 ignored=0 unique=0 fatal=0 anr=0 bad=0 parsed=0
+	local -a tags=() samples=()
+	jget logcat logcat_errors; rc=$?; errors="$REPLY"
+	if [ "$rc" -ne 0 ] && [ -z "$errors" ]; then
+		verdict 1 "Logcat недоступен или не завершён (код $rc)"; return
 	fi
-	c=$(printf '%s\n' "$errors" | wc -l)
-	[ "$NO_FILE_LOG" -eq 0 ] && printf '%s\n' "$errors" > "$ERR_LOG" 2>/dev/null
-
-	# Реальные падения: Java (FATAL EXCEPTION), нативные (Fatal signal), ANR
-	local fatal anr crashes=0
-	fatal=$(printf '%s\n' "$errors" | grep -cE 'FATAL EXCEPTION|Fatal signal [0-9]+')
-	anr=$(printf '%s\n' "$errors" | grep -c 'ANR in ')
-	crashes=$((fatal + anr))
-
-	local more=""; [ "$c" -ge 2000 ] && more="+"
-	kv "Строк ошибок" "$c$more ${DIM}(последние 2000)${NC}"
-	# Самые шумные теги вместо последних строк — сразу видно, кто спамит
+	[ "$rc" -eq 0 ] || note "Logcat недоступен полностью (код $rc) — частичный вывод"
+	if [ "$NO_FILE_LOG" -eq 0 ]; then
+		{ printf '%s\n' "$errors" > "$ERR_LOG"; } 2>/dev/null || note "Не удалось записать $ERR_LOG"
+	fi
+	stats=$(printf '%s\n' "$errors" | logcat_analysis) || { verdict 1 "ошибка анализа Logcat"; return; }
+	while IFS= read -r rec; do
+		case "$rec" in
+			C\|*) IFS='|' read -r _ w e ignored unique fatal anr bad parsed <<< "$rec" ;;
+			T\|*) tags+=("${rec#T|}") ;;
+			S\|*) samples+=("${rec#S|}") ;;
+		esac
+	done <<< "$stats"
 	local tag n
-	while read -r n tag; do
-		[ -n "$tag" ] && kv "  $tag" "$n"
-	done < <(printf '%s\n' "$errors" | awk '{
-			t = ""
-			for (i = 5; i <= NF; i++) if ($i == "E" || $i == "F") { t = $(i+1); break }
-			sub(/:$/, "", t); if (t != "") cnt[t]++
-		} END { for (t in cnt) print cnt[t], t }' | sort -rn | head -n 3)
-	if [ "$crashes" -gt 0 ]; then
-		printf '%s\n' "$errors" | grep -E 'FATAL EXCEPTION|Fatal signal|ANR in ' | tail -n 3 | while IFS= read -r line; do
-			note "› ${line:0:150}"
-		done
-	fi
-	[ "$NO_FILE_LOG" -eq 0 ] && note "Полный список: $ERR_LOG"
-
-	if [ "$crashes" -gt 0 ]; then
-		verdict 2 "падения приложений: $fatal, ANR: $anr"
-	elif [ "$c" -gt 1000 ]; then
-		verdict 1 "много ошибок — см. теги выше"
+	kv "Строк W / E,F" "$w / $e ${DIM}(окно до $LOGCAT_LIMIT)${NC}"
+	kv "Известный шум" "$ignored"
+	kv "Уник. ошибок" "$unique"
+	kv "Сбои / ANR" "$fatal / $anr"
+	for rec in "${tags[@]}"; do n="${rec%%|*}"; tag="${rec#*|}"; kv "  $tag" "$n"; done
+	for rec in "${samples[@]}"; do note "› ${rec:0:200}"; done
+	[ "$bad" -gt 0 ] && note "Не распознано строк: $bad"
+	[ "$NO_FILE_LOG" -eq 0 ] && note "Сырой вывод окна: $ERR_LOG"
+	if [ "$((fatal + anr))" -gt 0 ]; then
+		verdict 2 "маркеры падений: $fatal, ANR: $anr"
+	elif [ "$rc" -ne 0 ] || [ "$bad" -gt 0 ]; then
+		verdict 1 "результат Logcat неполный"
+	elif [ "$unique" -ge "$LOGCAT_WARN" ]; then
+		verdict 1 "много уникальных ошибок"
 	else
-		verdict 0 "падений нет"
+		verdict 0 "маркеры падений в доступном окне не найдены"
 	fi
 }
-
 # ── Процессы ─────────────────────────────────────────────────────────────────
 
 # [3.9] «Топ процессов» в духе htop. %CPU из ps — среднее за всё время жизни
@@ -3165,7 +3414,7 @@ detect_root() {
 
 uptime_str() {
 	local up _
-	read -r up _ < "$R/proc/uptime" 2>/dev/null
+	read -r up _ 2>/dev/null < "$R/proc/uptime"
 	up=${up%%.*}
 	is_int "${up:-x}" || { REPLY="?"; return; }
 	local d=$((up / 86400)) h=$(( (up % 86400) / 3600 )) m=$(( (up % 3600) / 60 ))
@@ -3290,8 +3539,10 @@ print_system() {
 	uptime_str; kv "Время работы" "$REPLY"
 	# [3.15.3] Время экрана и разблокировки за сегодня (см. SCR_AWK)
 	local day sec home st_t st_u
-	printf -v day '%(%Y-%m-%d)T' -1; printf -v sec '%(%H:%M:%S)T' -1
-	sec=$(( 10#${sec:0:2} * 3600 + 10#${sec:3:2} * 60 + 10#${sec:6:2} ))
+	time_fmt day "%Y-%m-%d" -1; time_fmt sec "%H:%M:%S" -1
+	if [[ "$sec" =~ ^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$ ]]; then
+		sec=$(( 10#${sec:0:2} * 3600 + 10#${sec:3:2} * 60 + 10#${sec:6:2} ))
+	else sec=0; fi
 	jget home cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; home=$(jout | tail -n 1)
 	jget usagestats dumpsys usagestats
 	read -r st_t st_u < <(jout | awk -v day="$day" -v now="$sec" -v home="${home%%/*}" \
@@ -3390,6 +3641,7 @@ check_security() {
 	kv "Статус AVB" "$VB_LABEL"
 	note "ядро: ${VB_REAL:-${VB_DEVSTATE:-—}} · свойства: ${VB_PROP:-—}/flash.locked=${VB_LOCKPROP:-—}"
 	note "Вердикт Play Integrity выносят серверы Google — локально его не проверить."
+	[ "$EXTENDED" -eq 1 ] && print_integrity_modules
 	local se; se=$(getenforce 2>/dev/null)
 	case "$se" in
 		Enforcing)  kv "SELinux" "${GREEN}Enforcing${NC}" ;;
@@ -3429,15 +3681,50 @@ check_security() {
 #     «App & game spoofing»;
 #   переключатели Google Фото и Snapchat Evolver показывает, только если приложение стоит.
 # Содержимое keybox (spoof_trickystore_keybox) не читается и не выводится.
+# [3.19] Номер календарного дня по григорианскому календарю (UTC).
+# Не используем date -d: разбор дат отличается в версиях Toybox.
+date_day() {
+	REPLY=""
+	[[ "$1" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
+	local y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]})) i prior
+	local -a lengths=(31 28 31 30 31 30 31 31 30 31 30 31)
+	[ "$y" -ge 1970 ] && [ "$m" -ge 1 ] && [ "$m" -le 12 ] || return 1
+	if (( y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) )); then lengths[1]=29; fi
+	[ "$d" -ge 1 ] && [ "$d" -le "${lengths[$((m-1))]}" ] || return 1
+	prior=$((y-1)); REPLY=$((365*prior + prior/4 - prior/100 + prior/400 + d))
+	for ((i=0;i<m-1;i++)); do REPLY=$((REPLY+lengths[i])); done
+}
+# Только обнаружение локальных модулей по id/name; не читать закрытые ключи,
+# не запускать их скрипты, не менять конфиги и не выдавать локальный статус
+# за результат серверной аттестации.
+print_integrity_modules() {
+	local m id name ver type state
+	for m in "$R"/data/adb/modules/*/; do
+		m="${m%/}"; mod_prop "$m/module.prop" id; id="${REPLY:-${m##*/}}"
+		mod_prop "$m/module.prop" name; name="${REPLY:-$id}"
+		case "${id,,} ${name,,}" in
+			*keyattestation*|*key\ attestation*) type="Key Attestation" ;;
+			*trickystore*|*tricky\ store*) type="Tricky Store" ;;
+			*playintegrityfix*|*play\ integrity\ fix*|*playintegrityfork*|*play\ integrity\ fork*|*chiteroman*) type="PIF" ;;
+			*) continue ;;
+		esac
+		mod_prop "$m/module.prop" version; ver="$REPLY"
+		state="обнаружен"
+		[ -e "$m/disable" ] && state="отключён"
+		[ -e "$m/remove" ] && state="ожидает удаления"
+		kv "$type" "$name${ver:+ · $ver} · $state ${DIM}(результат аттестации неизвестен)${NC}"
+	done
+}
+
 check_spoofing() {
 	prop ro.evolution.version; [ -n "$REPLY" ] || return 0
 	local ver; prop ro.evolution.display.version; ver="$REPLY"
 	section "ПОДМЕНА" "(Evolution X${ver:+ ${ver%%-*}})"
 
 	local sysl secl kb
-	settings_list system; sysl=$(printf '%s\n' "$REPLY" | grep -E '^spoof_(trickystore|pif)_enabled=')
+	settings_list system || { verdict 1 "настройки подмены недоступны"; return; }; sysl=$(printf '%s\n' "$REPLY" | grep -E '^spoof_(trickystore|pif)_enabled=')
 	# keybox уже заменён на «1» в settings_list_raw: его содержимого в памяти нет
-	settings_list secure; secl=$(printf '%s\n' "$REPLY" | grep -E '^(spoof_trickystore_(keybox|keybox_source|patch|last_fetched|last_revocation_status|last_revocation_reason|last_revocation_check)|per_apps_device_spoof(_enabled)?|pi_pp_spoof|pi_pp_model|pi_pp_targets|pi_tensor_spoof|tensor_targets|pi_photos_spoof|pi_snapchat_spoof)=')
+	settings_list secure || { verdict 1 "метаданные подмены недоступны"; return; }; secl=$(printf '%s\n' "$REPLY" | grep -E '^(spoof_trickystore_(keybox|keybox_source|patch|last_fetched|last_revocation_status|last_revocation_reason|last_revocation_check)|per_apps_device_spoof(_enabled)?|pi_pp_spoof|pi_pp_model|pi_pp_targets|pi_tensor_spoof|tensor_targets|pi_photos_spoof|pi_snapchat_spoof)=')
 	sv() {   # sv СПИСОК КЛЮЧ ПО_УМОЛЧАНИЮ → REPLY
 		REPLY=$(printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1)
 		[ -z "$REPLY" ] || [ "$REPLY" = "null" ] && REPLY="$3"
@@ -3452,8 +3739,10 @@ check_spoofing() {
 	local bdate=""; [[ "$ver" =~ ([0-9]{8}) ]] && bdate="${BASH_REMATCH[1]}"
 
 	# Tricky Store: включён ли, keybox (есть ли и что сказала проверка прошивки), патч
-	local ts src st rs chk patch line
-	sv "$sysl" spoof_trickystore_enabled 1; onoff "$REPLY"; ts="$REPLY"
+	local ts src st rs chk patch line ts_enabled pif_enabled today today_day="" expiry_day="" days=""
+	today=$(date -u +%Y-%m-%d 2>/dev/null)
+	date_day "$today" && today_day="$REPLY"
+	sv "$sysl" spoof_trickystore_enabled 1; ts_enabled="$REPLY"; onoff "$REPLY"; ts="$REPLY"
 	sv "$secl" spoof_trickystore_keybox 0; kb="$REPLY"
 	sv "$secl" spoof_trickystore_keybox_source ""; src="$REPLY"
 	sv "$secl" spoof_trickystore_last_revocation_status ""; st="$REPLY"
@@ -3465,6 +3754,7 @@ check_spoofing() {
 		case "$st" in
 			VALID)          line="keybox: ${GREEN}действителен${NC}" ;;
 			EXPIRING_SOON)  line="keybox: ${YELLOW}скоро истечёт${NC}" ;;
+			EXPIRED)        line="keybox: ${RED}срок истёк${NC}" ;;
 			REVOKED)        line="keybox: ${RED}отозван${NC}" ;;
 			SUSPENDED)      line="keybox: ${RED}приостановлен${NC}" ;;
 			CHAIN_INVALID)
@@ -3486,41 +3776,61 @@ check_spoofing() {
 		tg=$(printf '%s\n' "$REPLY" | tr ',' '\n' | grep -c '[^[:space:]]'); tg=" · приложений: $tg"
 	fi
 	kv "Tricky Store" "$ts · $line${patch:+ · патч $patch}$tg"
+	# Дату из причины проверки показываем только как метаданные прошивки.
+	# Без чтения keybox и X.509-парсера невозможно независимо проверить notAfter.
+	if [ "$kb" = 1 ] && { [ "$st" = EXPIRING_SOON ] || [ "$st" = EXPIRED ]; }; then
+		if [ -n "$today_day" ] && date_day "$rs"; then
+			expiry_day="$REPLY"; days=$((expiry_day-today_day))
+			kv "Срок keybox" "$rs · разница UTC: $days дн. ${DIM}(по причине проверки прошивки)${NC}"
+		else
+			kv "Срок keybox" "точная дата не подтверждена"
+		fi
+		[ "$ts_enabled" = 1 ] && verdict 1 "Tricky Store: срок по данным прошивки требует внимания"
+	elif [ "$kb" = 1 ] && [ "$ts_enabled" = 1 ]; then
+		case "$st" in
+			REVOKED|SUSPENDED|UNTRUSTED_ROOT) verdict 1 "Tricky Store: проблема по данным прошивки" ;;
+			CHAIN_INVALID) [[ "$rs" == "ошибка проверки в Evolver"* ]] || verdict 1 "Tricky Store: цепочка недействительна по данным прошивки" ;;
+		esac
+	fi
 	local fet=""; sv "$secl" spoof_trickystore_last_fetched ""; fet="$REPLY"
 	if [ -n "$rs" ] || is_int "${chk:-x}" || is_int "${fet:-x}"; then
 		local when="" got=""
-		is_int "${fet:-x}" && [ "$fet" -gt 0 ] && printf -v got 'скачан %(%d.%m.%Y %H:%M)T' $((fet / 1000))
-		is_int "${chk:-x}" && [ "$chk" -gt 0 ] && printf -v when 'проверка %(%d.%m.%Y %H:%M)T' $((chk / 1000))
+		is_int "${fet:-x}" && [ "$fet" -gt 0 ] && time_fmt got "скачан %d.%m.%Y %H:%M" $((fet / 1000))
+		is_int "${chk:-x}" && [ "$chk" -gt 0 ] && time_fmt when "проверка %d.%m.%Y %H:%M" $((chk / 1000))
 		[ -n "$got" ] && when="$got${when:+ · $when}"
 		note "${when}${rs:+${when:+ · }причина: $rs}"
 	fi
 
 	# PIF: включён ли и под какой Pixel подделан отпечаток (модель и продукт из JSON)
 	local pif cfg model prod pp
-	sv "$sysl" spoof_pif_enabled 1; onoff "$REPLY"; pif="$REPLY"
-	cfg=$(settings get secure spoof_pif_config 2>/dev/null)
+	sv "$sysl" spoof_pif_enabled 1; pif_enabled="$REPLY"; onoff "$REPLY"; pif="$REPLY"
+	jget pif_config settings get secure spoof_pif_config || REPLY=""; cfg="$REPLY"
 	model=$(printf '%s' "$cfg" | grep -oE '"MODEL" *: *"[^"]*"' | head -n 1 | sed 's/.*: *"//; s/"$//')
 	prod=$(printf '%s' "$cfg" | grep -oE '"PRODUCT" *: *"[^"]*"' | head -n 1 | sed 's/.*: *"//; s/"$//')
 	pp=$(printf '%s' "$cfg" | grep -oE '"SECURITY_PATCH" *: *"[^"]*"' | head -n 1 | sed 's/.*: *"//; s/"$//')
 	[ -n "$pp" ] && { ymd "$pp"; pp="$REPLY"; }
-	# [3.18] Canary-отпечаток: срок как в Evolver — 42 дня от даты выпуска (или от 1-го
-	# числа месяца), дни — с отбрасыванием дробной части; ручной импорт; SDK для DroidGuard
-	local can="" rel mon exp now d extra=""
+	# [3.19] 42 календарных дня как в исходной логике Evolver; до 3 дней
+	# включительно — предупреждение, но не серверный вердикт Play Integrity.
+	local can="" rel mon rel_day d extra="" can_warn=0
 	jstr _canary_release_date; rel="$REPLY"; jstr _canary_month; mon="$REPLY"
-	[ -z "$rel" ] && [[ "$mon" =~ ^[0-9]{4}-[0-9]{2}$ ]] && rel="$mon-01"
-	if [[ "$rel" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp=$(date -d "$rel" +%s 2>/dev/null); then
-		printf -v now '%(%s)T' -1
-		d=$(( (exp + 42 * 86400 - now) / 86400 ))
-		if [ $(( exp + 42 * 86400 )) -lt "$now" ]; then can=" · Canary ${YELLOW}истёк${NC}"
-		else can=" · Canary, осталось $d дн."; fi
+	[ -z "$rel" ] && [ -n "$mon" ] && rel="$mon-01"
+	if [ -n "$rel" ]; then
+		if [ -n "$today_day" ] && date_day "$rel" && [ "$REPLY" -le "$today_day" ]; then
+			rel_day="$REPLY"; d=$((rel_day+42-today_day))
+			if [ "$d" -lt 0 ]; then can=" · Canary ${YELLOW}расчётный срок истёк${NC}"; can_warn=1
+			elif [ "$d" -eq 0 ]; then can=" · Canary ${YELLOW}дата окончания сегодня${NC}"; can_warn=1
+			elif [ "$d" -le 3 ]; then can=" · Canary ${YELLOW}осталось $d дн.${NC}"; can_warn=1
+			else can=" · Canary, осталось $d дн."; fi
+		else can=" · Canary: дата неизвестна/некорректна"; fi
 	fi
 	jstr manually_imported; [ "$REPLY" = "true" ] && extra="$extra · импортирован вручную"
 	jstr spoofVendingSdk; [ "$REPLY" = "1" ] && extra="$extra · SDK для DroidGuard"
 	if [ -n "$model" ]; then
 		kv "PIF" "$pif · $model${prod:+ ${DIM}($prod)${NC}}${pp:+ · патч $pp}$can$extra"
 	else
-		kv "PIF" "$pif ${DIM}· конфиг не загружен${NC}"
+		kv "PIF" "$pif ${DIM}· модель не определена${NC}$can$extra"
 	fi
+	[ "$pif_enabled" = 1 ] && [ "$can_warn" -eq 1 ] && verdict 1 "PIF: расчётный срок Canary ≤ 3 дней"
 
 	# Свойства Pixel и Tensor для выбранных приложений
 	local v m n
@@ -3531,7 +3841,7 @@ check_spoofing() {
 	local mn=""
 	if [ -n "$m" ]; then
 		[ "$(printf '%s' "$cfg" | grep -oE '"DEVICE" *: *"[^"]*"' | head -n 1 | sed 's/.*: *"//; s/"$//')" = "$m" ] && mn="$model"
-		[ -z "$mn" ] && mn=$(settings get secure pi_pixel_device_cache 2>/dev/null | grep -oE "\"codename\":\"$m\",\"model\":\"[^\"]*\"" | head -n 1 | sed 's/.*"model":"//; s/"$//')
+		[ -z "$mn" ] && { jget pixel_device_cache settings get secure pi_pixel_device_cache; mn=$(jout | grep -oE "\"codename\":\"$m\",\"model\":\"[^\"]*\"" | head -n 1 | sed 's/.*"model":"//; s/"$//'); }
 		if [ -n "$mn" ]; then m="$mn ${DIM}($m)${NC}"; else m="модель $m"; fi
 	fi
 	sv "$secl" pi_pp_targets ""; if [ -n "$REPLY" ]; then cnt "$REPLY"; n="приложений: $REPLY"; else n="список по умолчанию"; fi
@@ -3752,12 +4062,54 @@ lsp_locate() {
 	for m in "$R/data/adb/lspd/cli" "$LSP_FW/cli"; do [ -f "$m" ] && { LSP_CLI="$m"; break; }; done
 	return 0
 }
-lsp_cli() {   # ответы CLI на status и modules ls подряд, через строку-разделитель
-	local to=""
-	command -v timeout >/dev/null 2>&1 && to="timeout 20"
-	$to sh "$LSP_CLI" --json status 2>/dev/null
-	echo "@@modules@@"
-	$to sh "$LSP_CLI" --json modules ls 2>/dev/null
+lsp_cli() {   # ровно два запуска Java на проход, общее ожидание ограничено job()
+	local rc1 rc2
+	sh "$LSP_CLI" --json status 2>/dev/null; rc1=$?
+	printf '\n@@modules@@\n'
+	sh "$LSP_CLI" --json modules ls 2>/dev/null; rc2=$?
+	[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]
+}
+# [3.19] JSON CLI: компактная и многострочная выдача, порядок полей любой.
+# Читаем только строковые PACKAGE/STATUS внутри одного объекта; строки и
+# escape-последовательности разбираются отдельно, чтобы не спутать границы.
+# Не объявляем пустой список достоверным без success:true.
+lsp_parse() {
+	awk '
+		{ src=src $0 "\n" }
+		END {
+			depth=0; nesting=0; instr=0; escaped=0; key=""; pending=""; ok=0
+			for(i=1;i<=length(src);i++) {
+				c=substr(src,i,1)
+				if (instr) {
+					if (escaped) { token=token "\\" c; escaped=0; continue }
+					if (c=="\\") { escaped=1; continue }
+					if (c!="\"") { token=token c; continue }
+					instr=0; j=i+1; while(substr(src,j,1) ~ /[[:space:]]/ && j<=length(src)) j++
+					if (substr(src,j,1)==":") { key=token; pending=key; i=j }
+					else {
+						if (pending=="PACKAGE") pkg[depth]=token
+						if (pending=="STATUS") status[depth]=token
+						pending=""
+					}
+					continue
+				}
+				if (c=="\"") { instr=1; token=""; continue }
+				if (c ~ /[[:space:]]/) continue
+				if (depth==1 && pending=="success" && substr(src,i,4)=="true" && substr(src,i+4,1) ~ /[[:space:],}]/) { ok=1; i+=3; pending=""; continue }
+				if (c=="{") { if (nesting==0 && roots++) { invalid=1; break }; stack[++nesting]=c; depth++; pkg[depth]=""; status[depth]=""; pending=""; continue }
+				if (c=="}") {
+					if (depth<1 || stack[nesting]!="{") { invalid=1; break }; delete stack[nesting--]
+					if (pkg[depth] ~ /^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$/ && status[depth] ~ /^(enabled|disabled)$/ && !seen[pkg[depth]]++) {
+						rows[++n]=pkg[depth] "\t" status[depth]
+					} else if (pkg[depth]!="" || status[depth]!="") incomplete=1
+					delete pkg[depth]; delete status[depth]; depth--; pending=""; continue
+				}
+				if (c=="[") { if (nesting==0) { invalid=1; break }; stack[++nesting]=c; pending="" }
+				if (c=="]") { if (stack[nesting]!= "[") { invalid=1; break }; delete stack[nesting--]; pending="" }
+				if (c==",") pending=""
+			}
+			if (ok && !invalid && !incomplete && depth==0 && nesting==0 && !instr && roots==1) { for(i=1;i<=n;i++) print rows[i]; print "OK" }
+		}'
 }
 lsp_prefetch() {
 	lsp_locate || return 0
@@ -3777,17 +4129,18 @@ print_lsposed() {
 	# Список модулей: пакет<TAB>enabled|disabled
 	local list="" cli_ok=0 c_st c_ls
 	if [ -n "$cli" ] && [ ! -e "$fwdir/disable" ]; then
-		jget lsp_cli lsp_cli
+		local cli_rc
+		jget lsp_cli lsp_cli; cli_rc=$?
 		c_st="${REPLY%%@@modules@@*}"; c_ls="${REPLY#*@@modules@@}"
 		[[ "$REPLY" == *@@modules@@* ]] || c_ls=""
-		api=$(printf '%s\n' "$c_st" | awk -F': *' '/"API Version"/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
-		list=$(printf '%s\n' "$c_ls" | awk '
-			/"success": *true/ { ok = 1 }
-			/"PACKAGE"/ { p = $0; sub(/^[^:]*: *"/, "", p); sub(/".*/, "", p) }
-			/"STATUS"/  { s = $0; sub(/^[^:]*: *"/, "", s); sub(/".*/, "", s); if (p != "") print p "\t" s; p = "" }
-			END { if (ok) print "OK" }')
-		[[ "$list" == *OK ]] && cli_ok=1
-		list="${list%OK}"; list="${list%$'\n'}"
+		local api_re='"API Version"[[:space:]]*:[[:space:]]*"?([0-9]+)'
+		[[ "$c_st" =~ $api_re ]] && api="${BASH_REMATCH[1]}"
+		if [ "$cli_rc" -eq 0 ]; then
+			list=$(printf '%s\n' "$c_ls" | lsp_parse)
+			if [[ "$list" == OK || "$list" == *$'\nOK' ]]; then
+				cli_ok=1; list="${list%OK}"; list="${list%$'\n'}"
+			else list=""; fi
+		fi
 	fi
 
 	# Кэш менеджера: встроенный менеджер живёт в com.android.shell, отдельный — в своём пакете
@@ -3821,18 +4174,26 @@ print_lsposed() {
 		return 0
 	fi
 	if [ -z "$list" ]; then
-		emit "  ${RED}Модули не установлены, не обнаружены или не активированы${NC}"
+		if [ "$cli_ok" -eq 1 ]; then emit "  Модули не обнаружены"
+		else emit "  ${YELLOW}Список модулей неизвестен${NC}"; fi
 		return 0
 	fi
 
 	local st tag stc sp out ver cp apk name apis desc dref nocache=0
 	local p_desc p_min p_tgt m_dsc m_min k a b c
-	# [3.16] dumpsys package по всем модулям — параллельно (на Pixel 4.9 → 1.5 с)
-	while IFS=$'\t' read -r pkg st; do
-		[ -n "$pkg" ] && job "pkg_$pkg" dumpsys package "$pkg"
-	done <<< "$list"
-	while IFS=$'\t' read -r pkg st; do
-		[ -n "$pkg" ] || continue
+	# [3.19] Не запускаем десятки/сотни Binder-вызовов одновременно.
+	local -a pkg_rows=(); local row pos batch_end j
+	while IFS= read -r row; do [ -n "$row" ] && pkg_rows+=("$row"); done <<< "$list"
+	for ((pos=0; pos<${#pkg_rows[@]}; pos++)); do
+		if ((pos % LSP_BATCH == 0)); then
+			batch_end=$((pos+LSP_BATCH)); [ "$batch_end" -le "${#pkg_rows[@]}" ] || batch_end=${#pkg_rows[@]}
+			for ((j=pos; j<batch_end; j++)); do
+				IFS=$'\t' read -r pkg st <<< "${pkg_rows[$j]}"
+				[[ "$pkg" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]] && job "pkg_$pkg" dumpsys package "$pkg"
+			done
+		fi
+		IFS=$'\t' read -r pkg st <<< "${pkg_rows[$pos]}"
+		[[ "$pkg" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]] || continue
 		case "$st" in
 			enabled)  st="вкл.";  stc="$GREEN" ;;
 			disabled) st="выкл."; stc="$YELLOW" ;;
@@ -3905,7 +4266,7 @@ print_lsposed() {
 		desc="${desc//[[:cntrl:]]/ }"
 		[ "$TERM_COLS" -eq 0 ] && [ ${#desc} -gt 160 ] && desc="${desc:0:157}..."
 		wrap_emit 11 "${DIM}${desc}${NC}"
-	done <<< "$list"
+	done
 	[ "$nocache" -eq 1 ] && note "Описания хранятся в ресурсах APK: откройте список модулей в менеджере $fork — он сохранит их в кэш, и скрипт их покажет."
 }
 
@@ -4104,7 +4465,7 @@ open_log() {
 	fi
 	if { exec 3>>"$LOG"; } 2>/dev/null; then
 		LOG_FD_OPEN=1
-		local ts; printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
+		local ts; time_fmt ts "%Y-%m-%d %H:%M:%S" -1
 		printf '\n══════ СЕАНС %s ══════\n' "$ts" >&3
 	fi
 }
@@ -4134,7 +4495,7 @@ discover_sections() {
 
 	# 1) все функции, которые вызывают section "…"
 	while read -r _ _ f; do
-		case "$f" in section|run_dry|run_monitor|discover_sections) continue ;; esac
+		case "$f" in section|run_dry|run_monitor|discover_sections|jobs_report) continue ;; esac
 		body=$(declare -f "$f")
 		[[ "$body" =~ $re_sec ]] || continue
 		title="${BASH_REMATCH[2]}"
@@ -4217,6 +4578,7 @@ run_dry() {
 		fi
 	done
 
+	jobs_wait_all; jobs_report
 	CUR_SECTION="ИТОГ"
 	emit ""
 	emit "${BOLD}════════════════════════════════════════${NC}"
@@ -4278,7 +4640,7 @@ run_monitor() {
 	load_verified_boot
 	# [3.16] Кэши прохода: в режиме --loop каждый проход читает всё заново
 	sg_reset; PART_LOADED=0; KCFG_LOADED=0
-	jobs_init
+	jobs_init || { close_log; printf '[!] Не удалось создать приватный каталог фоновых задач\n' >&2; return "$EXIT_INTERNAL"; }
 
 	if [ "$DRY_RUN" -eq 1 ]; then
 		run_dry
@@ -4321,6 +4683,7 @@ run_monitor() {
 		print_kernel_extended
 	fi
 
+	jobs_wait_all; jobs_report
 	CUR_SECTION="ИТОГ"
 	emit ""
 	emit "${BOLD}════════════════════════════════════════${NC}"
@@ -4481,8 +4844,8 @@ clear_screen() { [ "$QUIET" -eq 0 ] && [ -t 1 ] && clear; }
 
 if [ "$LOOP_INTERVAL" -gt 0 ]; then
 	acquire_lock || exit $?
-	trap 'release_lock; jobs_done' EXIT
-	trap 'printf "\n"; release_lock; exit 0' INT TERM
+	trap 'jobs_done; close_log; release_lock' EXIT
+	trap 'printf "\n"; exit 0' INT TERM
 	while true; do
 		start=$(date +%s)
 		clear_screen
@@ -4499,7 +4862,9 @@ if [ "$LOOP_INTERVAL" -gt 0 ]; then
 		fi
 	done
 else
-	trap 'jobs_done' EXIT
+	trap 'jobs_done; close_log' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	clear_screen
 	run_monitor
 	exit $?
